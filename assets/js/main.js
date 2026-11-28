@@ -1,7 +1,7 @@
-/* 杭电学习站 v2 —— 学院班级版
-   功能：课程库浏览/搜索 · 学院班级培养计划 · 我的课程导入(学习通复制粘贴) ·
+/* 杭电学习站 —— 全校课程库
+   功能：课程库浏览/搜索 · 全校培养计划(按学院·专业) · 我的课程导入(复制粘贴) ·
         课程学习/复习 · 分章习题练习 · 错题集(localStorage)
-   数据源：data/courses.js(window.COURSES 68门课) + data/programs.js(window.PROGRAMS) */
+   数据源：data/courses.js(window.COURSES 85门课) + data/catalog.js + data/programs2.js */
 (function () {
   'use strict';
 
@@ -25,10 +25,18 @@
     s = s.replace(/（[甲乙]）$/, '');               // 已被上面括号规则处理，双保险
     return s;
   }
-  /* 站内课程索引：按归一化名称匹配 */
+  /* 站内课程索引：
+     EXACT 以原名精确建表（避免「高等数学A1/A2」等同名不同层级被归一化后互相串门）；
+     LIB 以归一化名称建表，用于计划行名称与库内名称略有出入时的模糊兜底。 */
+  const EXACT = {};
   const LIB = {};
-  window.COURSES.forEach(c => { LIB[normName(c.name)] = c; });
+  window.COURSES.forEach(c => {
+    if (!EXACT[c.name]) EXACT[c.name] = c;
+    const k = normName(c.name);
+    if (!LIB[k]) LIB[k] = c;                    // 归一化冲突时保留首门，仅作兜底
+  });
   function findCourse(name) {
+    if (EXACT[name]) return EXACT[name];         // 原名精确命中优先
     const k = normName(name);
     if (!k) return null;
     if (LIB[k]) return LIB[k];
@@ -157,6 +165,7 @@
   /* KaTeX 渲染 */
   /* KaTeX 按需加载：首屏不加载 20 个字体文件，只有渲染公式时才拉取 */
   let katexPromise = null;
+  let katexLoadFailed = false;               // 加载失败后置真，杜绝 refreshMath 无限重试
   function ensureKatex() {
     if (katexPromise) return katexPromise;
     katexPromise = new Promise(resolve => {
@@ -169,11 +178,12 @@
       js.onload = () => {
         const ar = document.createElement('script');
         ar.src = 'assets/katex/contrib/auto-render.min.js?v=31';
-        ar.onload = () => resolve(true);
-        ar.onerror = () => resolve(false);
+        // 只有 auto-render 就绪才算成功；任一环节失败都复位 promise 并标记失败，避免死循环
+        ar.onload = () => resolve(!!window.renderMathInElement);
+        ar.onerror = () => { katexPromise = null; resolve(false); };
         document.head.appendChild(ar);
       };
-      js.onerror = () => resolve(false);
+      js.onerror = () => { katexPromise = null; resolve(false); };
       document.head.appendChild(js);
     });
     return katexPromise;
@@ -181,7 +191,6 @@
   window.ensureKatex = ensureKatex;
 
   function refreshMath() {
-    if (!window.renderMathInElement && !window.katex) { ensureKatex().then(() => refreshMath()); return; }
     if (window.renderMathInElement) {
       try {
         renderMathInElement(document.body, {
@@ -193,6 +202,9 @@
           ], throwOnError: false, strict: false
         });
       } catch (e) {}
+    } else if (!katexLoadFailed) {
+      // KaTeX 尚未就绪：首次触发按需加载，成功后再渲染；失败则停止，绝不无限重试
+      ensureKatex().then(ok => { if (ok) refreshMath(); else katexLoadFailed = true; });
     }
   }
 
@@ -485,7 +497,8 @@
         <span class="nm">${esc(m.name)}</span>
         ${hit ? `<span class="tag ok">已匹配站内库：${esc(hit.name)}（${(hit.chapters || []).length}章 / ${(hit.chapters || []).reduce((a, s) => a + (s.questions || []).length, 0)}题）</span>
           <span class="ops"><a class="chip" data-go="${esc(hit.id)}">学习</a>
-          <a class="chip" data-quiz="${esc(hit.id)}">练习</a></span>`
+          <a class="chip" data-quiz="${esc(hit.id)}">练习</a>
+          <button class="chip" data-del="${i}">移除</button></span>`
         : `<span class="tag no">未建库 · 可对照培养计划复习</span>
           <span class="ops"><button class="chip" data-del="${i}">移除</button></span>`}
       </div>`;
@@ -560,6 +573,9 @@
   }
   function renderTab(tab) {
     const c = curCourse, body = $('#tabBody');
+    // 同步顶部标签高亮，保证 openQuiz 等直接切面板的入口「高亮 tab == 当前内容」
+    const v = $('#viewCourse');
+    if (v) $$('.tab', v).forEach(x => x.classList.toggle('active', x.dataset.tab === tab));
     const chs = c.chapters || [];
     if (tab === 'learn') {
       let html = '';
@@ -678,19 +694,21 @@
       if (q._variant) return 0;
       const k = normKp(q); if (!k) return 0;
       const pool = kpIndex()[k] || [];
+      // 优先取同门课的同类题；course.id 为合成 __ghost__（错题全部重做）时退回全池
       const sameCourse = pool.filter(o => o.__cid === course.id);
-      const cand = (sameCourse.length ? sameCourse : pool).map(o => o.q);
+      const cand = (sameCourse.length ? sameCourse : pool);
       const seen = new Set(all.map(x => stemKey(x)));
       const extra = [];
-      for (const x of cand) {
-        const key = stemKey(x);
+      for (const o of cand) {
+        const key = stemKey(o.q);
         if (!key || seen.has(key)) continue;
-        seen.add(key); extra.push(x);
+        seen.add(key); extra.push(o);
         if (extra.length >= 2) break;
       }
       if (!extra.length) return 0;
-      extra.forEach((x, i) => {
-        all.splice(idx + 1 + i, 0, { ...x, chTitle: `同类巩固 · ${k}`, __cid: x.__cid || course.id, _variant: true });
+      extra.forEach((o, i) => {
+        // 用题目来源课的真实 __cid，避免错题重做时派生题落进 __ghost__ 幽灵分组
+        all.splice(idx + 1 + i, 0, { ...o.q, chTitle: `同类巩固 · ${k}`, __cid: o.__cid || course.id, _variant: true });
       });
       return extra.length;
     }
@@ -847,9 +865,14 @@
       const c = window.COURSES.find(x => x.id === cid);
       const q = state.wrong[cid][qi];
       const fb = $('.wb-fb', card);
+      // 按题目对象身份删除，而非渲染时捕获的下标：避免 900ms 延迟删除或并发移除导致删错题/越界报错
       const removeQ = () => {
-        state.wrong[cid].splice(qi, 1);
-        if (!state.wrong[cid].length) delete state.wrong[cid];
+        const arr = state.wrong[cid];
+        if (arr) {
+          const pos = arr.findIndex(x => x === q || (x.number === q.number && x.chTitle === q.chTitle));
+          if (pos >= 0) arr.splice(pos, 1);
+          if (!arr.length) delete state.wrong[cid];
+        }
         saveWrong(); renderWrongbook();
       };
       const ansLetter = optionLetterFromAnswer(q.answer);
